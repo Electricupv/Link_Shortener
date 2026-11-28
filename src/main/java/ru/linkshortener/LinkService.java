@@ -4,7 +4,14 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.security.SecureRandom;
 import java.time.Instant;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -15,18 +22,18 @@ public final class LinkService {
     private final AppConfig config;
     private final Supplier<Instant> clock;
     private final Supplier<String> codes;
+    private final Consumer<String> notifier;
     private final Map<String, ShortLink> links = new HashMap<>();
     private final Set<UUID> users = new HashSet<>();
-    private final Consumer<String> notifier;
 
-    public LinkService(AppConfig config, Supplier<Instant> clock, Supplier<String> codes,  Consumer<String> notifier) {
+    public LinkService(AppConfig config, Supplier<Instant> clock, Supplier<String> codes, Consumer<String> notifier) {
         this.config = config;
         this.clock = clock;
         this.codes = codes;
         this.notifier = notifier;
     }
 
-    public static Supplier<String> randomCodes(int length){
+    public static Supplier<String> randomCodes(int length) {
         SecureRandom random = new SecureRandom();
         return () -> {
             StringBuilder code = new StringBuilder(length);
@@ -37,13 +44,13 @@ public final class LinkService {
         };
     }
 
-    public synchronized UUID newUser(){
+    public synchronized UUID newUser() {
         UUID id = UUID.randomUUID();
         users.add(id);
         return id;
     }
 
-    public synchronized boolean userExists(UUID id){
+    public synchronized boolean userExists(UUID id) {
         return users.contains(id);
     }
 
@@ -62,8 +69,96 @@ public final class LinkService {
         return link;
     }
 
-    public String shortUrl(ShortLink link){
+    public synchronized ShortLink open(String shortUrl) {
+        ShortLink link = find(shortUrl);
+        if (link.limitReached()) {
+            throw new LinkException("Ссылка " + shortUrl(link) + " недоступна: лимит переходов исчерпан ("
+                    + link.clicks() + " из " + link.clickLimit() + ").");
+        }
+        link.click();
+        if (link.limitReached()) {
+            notify(
+                    link,
+                    "Лимит переходов по ссылке " + shortUrl(link) + " исчерпан. Дальнейшие переходы заблокированы.");
+        }
+        return link;
+    }
+
+    public synchronized ShortLink setClickLimit(UUID userId, String shortUrl, int clickLimit) {
+        ShortLink link = owned(userId, shortUrl);
+        link.setClickLimit(validateLimit(clickLimit));
+        return link;
+    }
+
+    public synchronized ShortLink setUrl(UUID userId, String shortUrl, String url) {
+        ShortLink link = owned(userId, shortUrl);
+        link.setUrl(validateUrl(url));
+        return link;
+    }
+
+    public synchronized void delete(UUID userId, String shortUrl) {
+        links.remove(owned(userId, shortUrl).code());
+    }
+
+    public synchronized List<ShortLink> list(UUID userId) {
+        removeExpired();
+        return links.values().stream()
+                .filter(link -> link.ownerId().equals(userId))
+                .sorted(Comparator.comparing(ShortLink::expiresAt))
+                .toList();
+    }
+
+    public synchronized int removeExpired() {
+        Instant now = clock.get();
+        List<ShortLink> expired = new ArrayList<>();
+        for (ShortLink link : links.values()) {
+            if (link.expiredAt(now)) {
+                expired.add(link);
+            }
+        }
+        expired.forEach(this::expire);
+        return expired.size();
+    }
+
+    public String shortUrl(ShortLink link) {
         return config.baseUrl() + "/" + link.code();
+    }
+
+    private ShortLink owned(UUID userId, String shortUrl) {
+        ShortLink link = find(shortUrl);
+        if (!link.ownerId().equals(userId)) {
+            throw new LinkException("Изменять и удалять ссылку может только её владелец.");
+        }
+        return link;
+    }
+
+    private ShortLink find(String shortUrl) {
+        ShortLink link = links.get(toCode(shortUrl));
+        if (link == null) {
+            throw new LinkException("Ссылка не найдена. Возможно, она удалена или срок её жизни истёк.");
+        }
+        if (link.expiredAt(clock.get())) {
+            expire(link);
+            throw new LinkException("Срок жизни ссылки " + shortUrl(link) + " истёк. Ссылка удалена.");
+        }
+        return link;
+    }
+
+    private void expire(ShortLink link) {
+        links.remove(link.code());
+        notify(link, "Срок жизни ссылки " + shortUrl(link) + " истёк. Ссылка удалена.");
+    }
+
+    private void notify(ShortLink link, String message) {
+        notifier.accept("Уведомление для " + link.ownerId() + ": " + message);
+    }
+
+    private String toCode(String shortUrl) {
+        String value = shortUrl == null ? "" : shortUrl.trim().replaceFirst("^https?://", "");
+        if (value.startsWith(config.baseUrl() + "/")) {
+            value = value.substring(config.baseUrl().length() + 1);
+        }
+        return value;
     }
 
     private int validateLimit(int limit) {
@@ -84,54 +179,4 @@ public final class LinkService {
         }
         throw new LinkException("Некорректный URL. Пример: https://example.com/page");
     }
-
-
-    public Supplier<Instant> getClock() {
-        return clock;
-    }
-
-    public synchronized ShortLink open(String shortUrl) {
-        ShortLink link = find(shortUrl);
-        if (link.limitReached()) {
-            throw new LinkException("Ссылка " + shortUrl(link) + " недоступна: лимит переходов исчерпан ("
-                    + link.clicks() + " из " + link.clickLimit() + ").");
-        }
-        link.click();
-        if (link.limitReached()) {
-            notify(
-                    link,
-                    "Лимит переходов по ссылке " + shortUrl(link) + " исчерпан. Дальнейшие переходы заблокированы.");
-        }
-        return link;
-    }
-
-    private ShortLink find(String shortUrl) {
-        ShortLink link = links.get(toCode(shortUrl));
-        if (link == null) {
-            throw new LinkException("Ссылка не найдена. Возможно, она удалена или срок её жизни истёк.");
-        }
-        if (link.expiredAt(clock.get())) {
-            expire(link);
-            throw new LinkException("Срок жизни ссылки " + shortUrl(link) + " истёк. Ссылка удалена.");
-        }
-        return link;
-    }
-
-    private String toCode(String shortUrl) {
-        String value = shortUrl == null ? "" : shortUrl.trim().replaceFirst("^https?://", "");
-        if (value.startsWith(config.baseUrl() + "/")) {
-            value = value.substring(config.baseUrl().length() + 1);
-        }
-        return value;
-    }
-
-    private void notify(ShortLink link, String message) {
-        notifier.accept("Уведомление для " + link.ownerId() + ": " + message);
-    }
-
-    private void expire(ShortLink link) {
-        links.remove(link.code());
-        notify(link, "Срок жизни ссылки " + shortUrl(link) + " истёк. Ссылка удалена.");
-    }
-
 }
